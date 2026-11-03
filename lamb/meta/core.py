@@ -370,6 +370,7 @@ class OperatorRegistry(object):
     }
 
     default_default_precedence = 9
+    tracked_fixities = (Fixity.PRE, Fixity.IN, Fixity.POST)
 
     class Operator(object):
         def __init__(self, _cls, *targs):
@@ -380,6 +381,7 @@ class OperatorRegistry(object):
             # least the tuple only?
             self.targs = targs
             self.arg_signature = types.TupleType(*self.targs)
+            self.fixity = self.cls.get_fixity()
 
         def __hash__(self):
             # these checks use only syntactic identity for types; add_operator
@@ -466,6 +468,7 @@ class OperatorRegistry(object):
             f(self)
 
     def op_change(self):
+        self.fixities_by_name = None
         for f in self.op_listeners:
             f(self)
 
@@ -481,10 +484,28 @@ class OperatorRegistry(object):
         self.right_assoc = set()
         self.left_assoc = set()
         self.op_precedence = collections.ChainMap({}, self.default_precedence)
+        self.fixities = {f: set() for f in self.tracked_fixities}
+        self.fixities_by_name = None
         self.op_change()
         self.bop_change()
 
-    def is_op_symbol(self, s):
+    def symbol_has_fixity(self, s, fixity):
+        if self.fixities_by_name is None:
+            self.fixities_by_name = {}
+            for f in self.tracked_fixities:
+                self.fixities_by_name[f] = {}
+                for op in self.fixities[f]:
+                    for n in op.get_names():
+                        if n not in self.fixities_by_name[f]:
+                            self.fixities_by_name[f][n] = set()
+                        self.fixities_by_name[f][n].add(op)
+        return s in self.fixities_by_name[fixity]
+
+    def is_op_symbol(self, s, fixity=None):
+        if fixity is not None:
+            # only check actual operators and not [] when this is provided
+            return self.symbol_has_fixity(s, fixity)
+
         return (s in self.ops
                 or s in self.default_arities
                 or s == '[]') # TODO: remove hard-coding
@@ -566,6 +587,9 @@ class OperatorRegistry(object):
         if not desc.arity in self.arities:
             self.arities[desc.arity] = dict()
         self.arities[desc.arity][desc] = desc
+        for f in self.tracked_fixities:
+            if desc.fixity & f:
+                self.fixities[f].add(desc)
         self.op_change()
 
     def remove_operator(self, symbol, op):
@@ -584,22 +608,32 @@ class OperatorRegistry(object):
             self.left_assoc.remove(symbol)
         if symbol in self.right_assoc:
             self.right_assoc.remove(symbol)
+        for f in self.tracked_fixities:
+            if op in self.fixities[f]:
+                del self.fixities[f][op]
         self.op_change()
 
-    def get_operators(self, *types, symbol=None, arity=None, cls=None, exact=False):
+    def get_operators(self, *types, symbol=None, arity=None, cls=None, fixity=None, exact=False):
         # this is currently basically a search function.
         # could add: filter on return type, way of doing the exact matching
         # algorithm in expr_factory, more general search on symbol names, ...
         if symbol is None:
-            symbol = list(self.ops.keys())
-        if not isinstance(symbol, collections.abc.Sequence) or isinstance(symbol, str):
-            symbol = [symbol]
+            sym_matches = list(self.ops.keys())
+        elif not isinstance(symbol, collections.abc.Sequence) or isinstance(symbol, str):
+            sym_matches = [symbol]
+        else:
+            sym_matches = symbol
+
         # we use a dict for the initial pass to both preserve order, and avoid
         # duplicates for cases where an operator matches multiple symbols
         all_matches = {}
-        for s in symbol:
+        for s in sym_matches:
             if s in self.ops:
                 all_matches.update(self.ops[s])
+
+        if fixity is not None:
+            all_matches = {all_matches[o]:o for o in all_matches if o in self.fixities[fixity]}
+
         all_matches = list(all_matches.keys())
 
         if cls is not None:
@@ -634,7 +668,7 @@ class OperatorRegistry(object):
     def _find_closest(self, symbol, ops, min=True):
         # finds the least or greatest elements in `ops` in a topological sort.
         # the ordering could be memoized as well, since doing this each time
-        # would cale badly with a lot of operators.
+        # would scale badly with a lot of operators.
         # (n.b. I half-wrote and deleted a lot of graph code that is way, way
         # overengineered for the current state of things. But it may be worth
         # revisiting, since this should be doable in linear time by using
@@ -1067,8 +1101,8 @@ class Language:
     def has_local(self, l):
         return l in self._parsing_locals
 
-    def is_op_symbol(self, s):
-        return self.registry.is_op_symbol(s) or s in self._parsing_locals
+    def is_op_symbol(self, s, fixity=None):
+        return self.registry.is_op_symbol(s, fixity=fixity) or s in self._parsing_locals
 
     def is_local(self, s):
         return s in self._parsing_locals
@@ -1974,11 +2008,11 @@ class TypedExpr(object):
         return combine_with_type_envs(_appl_factory, *appl_args)
 
     @classmethod
-    def _composite_factory(cls, *args, assignment=None):
+    def _composite_factory(cls, *args, fixity=None, assignment=None):
         # assumption: len(args) >= 1
         op = args[0]
         remainder = [cls.ensure_typed_expr(a) for a in args[1:]]
-        if get_language().is_op_symbol(op):
+        if get_language().is_op_symbol(op, fixity=fixity):
             return cls._construct_op(op, *remainder)
 
         # the only kind of operator-expression generated after this point is
@@ -1988,7 +2022,7 @@ class TypedExpr(object):
         return cls._construct_appl(op, *remainder, assignment=assignment)
 
     @classmethod
-    def factory(cls, *args, assignment=None, _globals=None, fullcopy=False, language=None):
+    def factory(cls, *args, fixity=None, assignment=None, _globals=None, fullcopy=False, language=None):
         """Factory method for TypedExprs.  Will return a TypedExpr or subclass.
 
         Special cases:
@@ -2037,7 +2071,7 @@ class TypedExpr(object):
             # This code path is for constructing complex TypedExprs where
             # args[0] must be a function / operator. Will potentially recurse
             # via ensure_typed_expr on all arguments.
-            return cls._composite_factory(*args, assignment=assignment)
+            return cls._composite_factory(*args, fixity=fixity, assignment=assignment)
 
     @classmethod
     def ensure_typed_expr(cls, s, typ=None, assignment=None):
@@ -2655,13 +2689,14 @@ class TypedExpr(object):
         cls.operator_style = False
         return cls.operator_style
 
-    def get_fixity(self, latex=False):
-        fixity = getattr(self, 'fixity', None)
+    @classmethod
+    def get_fixity(cls, latex=False):
+        fixity = getattr(cls, 'fixity', None)
         if latex:
-            fixity = getattr(self, 'latex_fixity', fixity)
+            fixity = getattr(cls, 'latex_fixity', fixity)
 
         if fixity is None:
-            return self.default_fixity()
+            return cls.default_fixity()
         else:
             return fixity
 
@@ -3531,6 +3566,8 @@ class TypedTerm(TypedExpr):
 
 class Partial(TypedExpr):
     canonical_name = "Partial"
+    fixity = Fixity.PRE
+
     def __init__(self, body, condition, typ=None, **kwargs):
         if condition is None:
             condition = from_python(True)
@@ -3714,6 +3751,8 @@ class Partial(TypedExpr):
         
 class Body(TypedExpr):
     canonical_name = "Body"
+    fixity = Fixity.PRE | Fixity.POST
+
     def __init__(self, body, typ=None, **kwargs):
         body, typ = self.type_constraint(body, typ)
         super().__init__("Body", body, typ=typ)
@@ -3744,6 +3783,8 @@ class Body(TypedExpr):
 
 class Condition(TypedExpr):
     canonical_name = "Condition"
+    fixity = Fixity.PRE | Fixity.POST
+
     def __init__(self, body, typ=None, **kwargs):
         typ = self.type_constraint(typ, types.type_t, constant=True)
         super().__init__("Condition", body, typ=typ)

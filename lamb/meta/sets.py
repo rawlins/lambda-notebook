@@ -5,7 +5,7 @@ from lamb import types, utils
 from .core import derived, get_type_system, BindingOp, TypedExpr, get_sopt
 from .core import BinaryGenericEqExpr, SyncatOpExpr, LFun, TypedTerm, to_python_container
 from .core import Tuple, is_concrete, to_concrete, TypeEnv, tp, te
-from .core import op_class, MapFun, ChainFun, OperatorRegistry
+from .core import op_class, MapFun, ChainFun, OperatorRegistry, Fixity
 from . import meta
 from .meta import MetaTerm
 from .ply import alphanorm_key, set_derivation
@@ -1159,6 +1159,8 @@ class FunDom(TypedExpr):
 
     arg_signature = tp("(<X,Y>,)")
 
+    fixity = Fixity.PRE | Fixity.POST
+
     def __init__(self, arg, typ=None, **kwargs):
         arg = self.type_constraint(arg, types.FunType)
         typ, _ = self.type_constraint(SetType(arg.type[0]), typ)
@@ -1222,6 +1224,8 @@ class FunCodom(TypedExpr):
     pre_simplify = True
 
     arg_signature = tp("(<X,Y>,)")
+
+    fixity = Fixity.PRE | Fixity.POST
 
     def __init__(self, arg, typ=None, **kwargs):
         arg = self.type_constraint(arg, types.FunType)

@@ -11,7 +11,7 @@ from lamb.parsing import Failure
 from lamb.types import TypeConstructor, TypeParseError
 
 from lamb.meta.core import Language, get_type_system, get_language, subassignment
-from lamb.meta.core import TypedExpr, Tuple, MapFun
+from lamb.meta.core import TypedExpr, Tuple, MapFun, Fixity
 
 
 def slang(l):
@@ -109,10 +109,12 @@ class VarSeq(ExprSeq):
 class OpExprAST(ASTNode):
     op: str
     op_i = None
+    fixity = Fixity.IN # overridden in FactorAST
     def instantiate(self, language=None, **kwargs):
         if not slang(language).is_op_symbol(self.op):
             raise ParseError(f"Unknown operator `{self.op}`", s=self.s, i=self.op_i)
         # TODO: validating ops against the registry doesn't work quite right
+        kwargs['fixity'] = self.fixity
         return TypedExpr.factory(self.op,
                                  *[n.instantiate(language=language, **kwargs) for n in self.children],
                                  language=language,
@@ -154,6 +156,8 @@ class OpExprAST(ASTNode):
 # prefix operator, symbol only. Prefix text operators use apply syntax.
 @astclass(label=Expr.FACTOR)
 class FactorAST(OpExprAST):
+    fixity = Fixity.PRE
+
     @classmethod
     def from_ast(cls, a):
         # a `factor` is a sequence of prefix operators followed by a more
@@ -176,11 +180,12 @@ class DotAST(ASTNode):
         # currently follows logic from facade: error unless there's a matching unary operator
         # of any kind.
         lhs = self.children[0].instantiate(language=language, **kwargs)
-        matches = slang(language).registry.get_operators(arity=1, symbol=self.attr)
+        matches = slang(language).registry.get_operators(arity=1, symbol=self.attr, fixity=Fixity.POST)
         if not matches:
             raise ParseError(
                 f"Unknown postfix unary operator `{self.attr}` for expression type `{lhs.type}`", s=self.s, i=self.i)
 
+        kwargs['fixity'] = Fixity.POST
         return TypedExpr.factory(self.attr, lhs, language=language, **kwargs)
 
 
@@ -195,7 +200,8 @@ class ApplyAST(ASTNode):
         else:
             rhs = self.children[1].instantiate(language=language, **kwargs)
 
-        if isinstance(self.children[0], TermNode) and self.children[0].is_operator(language):
+        kwargs['fixity'] = Fixity.PRE
+        if isinstance(self.children[0], TermNode) and self.children[0].is_operator(language, fixity=Fixity.PRE):
             return self.children[0].instantiate_as_operator(language, *rhs, **kwargs)
 
         if len(rhs) == 0:
@@ -209,8 +215,12 @@ class ApplyAST(ASTNode):
 @astclass(label=Expr.INDEX)
 class IndexAST(ASTNode):
     def instantiate(self, **kwargs):
+        lhs = self.children[0].instantiate(**kwargs)
+        if 'fixity' in kwargs:
+            # not currently usable with `[]` pseudo-operator
+            del kwargs['fixity']
         return TypedExpr.factory('[]',
-                                 self.children[0].instantiate(**kwargs),
+                                 lhs,
                                  self.children[1].instantiate(**kwargs),
                                  **kwargs)
 
@@ -373,8 +383,8 @@ class TermNode(ASTNode):
     name: str
     type: typing.Optional[TypeConstructor] = None
 
-    def is_operator(self, language):
-        return slang(language).is_op_symbol(self.name)
+    def is_operator(self, language, fixity=None):
+        return slang(language).is_op_symbol(self.name, fixity=fixity)
 
     def instantiate_as_operator(self, language, *args, **kwargs):
         if self.type is not None and self.is_operator(language): # if the latter is true, force the internal error below
@@ -398,7 +408,7 @@ class TermNode(ASTNode):
         if typ is None:
             typ = self.type
 
-        if self.is_operator(language):
+        if self.is_operator(language, fixity=kwargs.get('fixity', None)):
             raise ParseError(
                 f"Stray operator name `{self.name}` in expression", s=self.s, i=self.i)
 
@@ -599,7 +609,7 @@ class ExprParser(Unit):
 
         # opexpr -> SymbolOp.factor
         # (in the case of no operators, this amounts to opexpr -> factor, unlabeled)
-        # note a difference from python: because symbol ops are very flexible,
+        # note a difference from python: because glyph ops are very flexible,
         # an infix op followed by a prefix op (factor) must be separated by whitespace.
         # E.g. python parses "2 ++4" as +(2, +4), but we parse it as ++(2,4)
         # the redundant Whitespace() here is in order to ge the position right for error
